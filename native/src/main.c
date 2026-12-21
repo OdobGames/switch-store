@@ -162,7 +162,7 @@ static egl_entry_t g_egl_upd[120];
 static int g_egl_upd_n;
 
 typedef enum {
-    J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS, J_CANCEL, J_OPENED, J_START_SVC, J_LIBRARY, J_FETCH_KEYS, J_FETCH_FW
+    J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS, J_CANCEL, J_OPENED, J_START_SVC, J_LIBRARY, J_FETCH_KEYS, J_FETCH_FW, J_KF_CHECK
 } jkind_t;
 
 typedef struct job {
@@ -190,10 +190,11 @@ typedef struct job {
     egl_entry_t* lib_upd;
     int lib_upd_n;
     int k_prod_ok, k_title_ok, k_has_header, k_max_mk, k_title_count, k_fetching;
-    char k_status[160];
-    int f_ok, f_ncas, f_fetching;
+    int k_cfg, k_upd, k_utd;
+    char k_ver[40], k_rver[40], k_status[160];
+    int f_ok, f_ncas, f_fetching, f_cfg, f_upd, f_utd, kf_checking;
     double f_got, f_total;
-    char f_ver[32], f_phase[24], f_status[160];
+    char f_ver[32], f_rver[40], f_phase[24], f_status[160];
 
     /* categories */
     category_t c_cats[20];
@@ -317,18 +318,26 @@ typedef struct {
     int keys_max_mk;
     int keys_title_count;
     int keys_fetching;
+    int keys_cfg, keys_upd, keys_utd;
+    char keys_ver[40], keys_rver[40];
     int keys_fetch_need;
+    int keys_fetch_force;
     int keys_fetch_pending;
     unsigned int keys_poll_ms;
     char keys_status[160];
     int fw_ok;
     int fw_ncas;
     int fw_fetching;
+    int fw_cfg, fw_upd, fw_utd, kf_checking;
+    int kf_check_pending, kf_check_need;
+    int kf_confirm, kf_confirm_sel; /* 0 none, 1 keys up-to-date modal, 2 fw up-to-date modal */
     int fw_fetch_need;
+    int fw_fetch_force;
     int fw_fetch_pending;
     double fw_got;
     double fw_total;
     char fw_ver[32];
+    char fw_rver[40];
     char fw_phase[24];
     char fw_status[160];
 
@@ -843,7 +852,8 @@ static int thread_main(void* arg) {
         if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else { http_resp_free(&r); j->ok = 1; }
     } else if (j->kind == J_LIBRARY) {
-        snprintf(url, sizeof url, "%s/api/library", SERVICE_BASE);
+        snprintf(url, sizeof url, "%s/api/library%s", SERVICE_BASE,
+                 j->a == 2 ? "?check=force" : (j->a == 1 ? "?check=1" : ""));
         if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else {
@@ -859,6 +869,12 @@ static int thread_main(void* arg) {
                     j->k_has_header = jbool(jget(ks, "hasHeaderKey"), 0);
                     j->k_max_mk = jint(jget(ks, "maxMasterKey"), -1);
                     j->k_title_count = jint(jget(ks, "titleKeyCount"), 0);
+                    j->k_cfg = jbool(jget(ks, "configured"), 0);
+                    j->k_upd = jbool(jget(ks, "updateAvailable"), 0);
+                    j->k_utd = jbool(jget(ks, "upToDate"), 0);
+                    if (jbool(jget(ks, "checking"), 0)) j->kf_checking = 1;
+                    snprintf(j->k_ver, sizeof j->k_ver, "%s", jstr(jget(ks, "version"), ""));
+                    snprintf(j->k_rver, sizeof j->k_rver, "%s", jstr(jget(ks, "remoteVersion"), ""));
                     j->k_fetching = jbool(jget(ks, "fetching"), 0);
                     snprintf(j->k_status, sizeof j->k_status, "%s", jstr(jget(ks, "status"), ""));
                 }
@@ -866,10 +882,15 @@ static int thread_main(void* arg) {
                 if (fw) {
                     j->f_ok = jbool(jget(fw, "ok"), 0);
                     j->f_ncas = jint(jget(fw, "ncaCount"), 0);
+                    j->f_cfg = jbool(jget(fw, "configured"), 0);
+                    j->f_upd = jbool(jget(fw, "updateAvailable"), 0);
+                    j->f_utd = jbool(jget(fw, "upToDate"), 0);
+                    if (jbool(jget(fw, "checking"), 0)) j->kf_checking = 1;
                     j->f_fetching = jbool(jget(fw, "fetching"), 0);
                     j->f_got = jnum(jget(fw, "got"), 0);
                     j->f_total = jnum(jget(fw, "total"), 0);
                     snprintf(j->f_ver, sizeof j->f_ver, "%s", jstr(jget(fw, "version"), ""));
+                    snprintf(j->f_rver, sizeof j->f_rver, "%s", jstr(jget(fw, "remoteVersion"), ""));
                     snprintf(j->f_phase, sizeof j->f_phase, "%s", jstr(jget(fw, "phase"), ""));
                     snprintf(j->f_status, sizeof j->f_status, "%s", jstr(jget(fw, "status"), ""));
                 }
@@ -929,12 +950,20 @@ static int thread_main(void* arg) {
         }
     } else if (j->kind == J_FETCH_KEYS) {
         snprintf(url, sizeof url, "%s/api/keys/fetch", SERVICE_BASE);
-        if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        const char* body = j->a ? "{\"force\":true}" : "{\"force\":false}";
+        if (http_request("POST", url, NULL, body, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else { http_resp_free(&r); j->ok = 1; }
     } else if (j->kind == J_FETCH_FW) {
         snprintf(url, sizeof url, "%s/api/firmware/fetch", SERVICE_BASE);
-        if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        const char* body = j->a ? "{\"force\":true}" : "{\"force\":false}";
+        if (http_request("POST", url, NULL, body, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
+        else { http_resp_free(&r); j->ok = 1; }
+    } else if (j->kind == J_KF_CHECK) {
+        snprintf(url, sizeof url, "%s/api/setup/check", SERVICE_BASE);
+        const char* body = j->a ? "{\"force\":true}" : "{}";
+        if (http_request("POST", url, NULL, body, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else { http_resp_free(&r); j->ok = 1; }
     } else if (j->kind == J_START_SVC) {
@@ -979,7 +1008,7 @@ enum {
     PB_A = 0, PB_B, PB_X, PB_Y,
     PB_UP, PB_DOWN, PB_LEFT, PB_RIGHT,
     PB_L1, PB_R1, PB_L2, PB_R2, PB_START,
-    PB_R3, PB_TOUCHPAD,
+    PB_L3, PB_R3, PB_TOUCHPAD,
     PB_COUNT
 };
 
@@ -1021,6 +1050,7 @@ static int pad_raw(int b) {
         case PB_L2: return SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000;
         case PB_R2: return SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000;
         case PB_START: return SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_START);
+        case PB_L3: return SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_LEFTSTICK);
         case PB_R3: return SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
         case PB_TOUCHPAD: return SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_TOUCHPAD);
     }
@@ -1306,29 +1336,47 @@ static void request_library(void) {
     if (!app.online || g_job || app.lib_pending) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
+    int force_check = (app.screen == SCR_LIBRARY && app.kf_check_pending) ? 1 : 0;
     j->kind = J_LIBRARY;
+    j->a = force_check ? 2 : 0;
     app.lib_pending = 1;
     app.lib_need = 0;
     if (!start_job(j)) app.lib_pending = 0;
+    else if (force_check) app.kf_check_pending = 0;
 }
 
-static void request_fetch_keys(void) {
+static void request_kf_check(int force) {
+    if (!app.online) return;
+    if (g_job) { app.kf_check_need = 1; return; }
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_KF_CHECK;
+    j->a = force ? 1 : 0;
+    app.kf_check_need = 0;
+    app.kf_checking = 1;
+    app.keys_poll_ms = SDL_GetTicks();
+    if (!start_job(j)) app.kf_checking = 0;
+}
+
+static void request_fetch_keys(int force) {
     if (!app.online || app.keys_fetch_pending) return;
-    if (g_job) { app.keys_fetch_need = 1; return; }
+    if (g_job) { app.keys_fetch_need = 1; app.keys_fetch_force = force ? 1 : 0; return; }
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_FETCH_KEYS;
+    j->a = force ? 1 : 0;
     app.keys_fetch_pending = 1;
     app.keys_fetch_need = 0;
     if (!start_job(j)) app.keys_fetch_pending = 0;
 }
 
-static void request_fetch_fw(void) {
+static void request_fetch_fw(int force) {
     if (!app.online || app.fw_fetch_pending) return;
-    if (g_job) { app.fw_fetch_need = 1; return; }
+    if (g_job) { app.fw_fetch_need = 1; app.fw_fetch_force = force ? 1 : 0; return; }
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_FETCH_FW;
+    j->a = force ? 1 : 0;
     app.fw_fetch_pending = 1;
     app.fw_fetch_need = 0;
     if (!start_job(j)) app.fw_fetch_pending = 0;
@@ -1595,14 +1643,24 @@ static void consume_job(job_t* j) {
             app.keys_has_header = j->k_has_header;
             app.keys_max_mk = j->k_max_mk;
             app.keys_title_count = j->k_title_count;
+            app.keys_cfg = j->k_cfg;
+            app.keys_upd = j->k_upd;
+            app.keys_utd = j->k_utd;
+            snprintf(app.keys_ver, sizeof app.keys_ver, "%s", j->k_ver);
+            snprintf(app.keys_rver, sizeof app.keys_rver, "%s", j->k_rver);
             app.keys_fetching = j->k_fetching;
             snprintf(app.keys_status, sizeof app.keys_status, "%s", j->k_status);
             app.fw_ok = j->f_ok;
             app.fw_ncas = j->f_ncas;
+            app.fw_cfg = j->f_cfg;
+            app.fw_upd = j->f_upd;
+            app.fw_utd = j->f_utd;
+            app.kf_checking = j->kf_checking;
             app.fw_fetching = j->f_fetching;
             app.fw_got = j->f_got;
             app.fw_total = j->f_total;
             snprintf(app.fw_ver, sizeof app.fw_ver, "%s", j->f_ver);
+            snprintf(app.fw_rver, sizeof app.fw_rver, "%s", j->f_rver);
             snprintf(app.fw_phase, sizeof app.fw_phase, "%s", j->f_phase);
             snprintf(app.fw_status, sizeof app.fw_status, "%s", j->f_status);
             if (app.lib_sel[0] >= g_egl_roms_n) app.lib_sel[0] = g_egl_roms_n > 0 ? g_egl_roms_n - 1 : 0;
@@ -1636,13 +1694,17 @@ static void consume_job(job_t* j) {
         if (j->ok) {
             app.fw_fetching = 1;
             app.keys_poll_ms = SDL_GetTicks();
-            snprintf(app.fw_status, sizeof app.fw_status, "Downloading firmware 19.0.1...");
+            snprintf(app.fw_status, sizeof app.fw_status, "Downloading firmware...");
             app.lib_need = 1;
             logmsg("firmware fetch started from library");
         } else {
             snprintf(app.fw_status, sizeof app.fw_status, "Firmware fetch failed: %s", j->err[0] ? j->err : "error");
             logmsg("firmware fetch failed: %s", j->err);
         }
+    } else if (j->kind == J_KF_CHECK) {
+        app.kf_checking = j->ok ? 1 : 0;
+        app.keys_poll_ms = SDL_GetTicks();
+        app.lib_need = 1;
     }
 }
 
@@ -2698,6 +2760,47 @@ static void draw_library_panel(int x, int y, int w, int h, const char* title,
     }
 }
 
+static void draw_kf_confirm(void) {
+    int is_fw = (app.kf_confirm == 2);
+    ui_rect(0, 0, 1920, 1080, 0xC8050507u);
+    const int mw = 860, mh = 370;
+    int mx = (1920 - mw) / 2, my = (1080 - mh) / 2;
+    ui_round_rect(mx, my, mw, mh, 20, C_PANEL);
+    ui_round_rect_outline(mx, my, mw, mh, 20, 1, C_LINE);
+    ui_text(F_TINY, mx + 44, my + 34, "KEYS & FIRMWARE", C_AMBER);
+    ui_text(F_H1, mx + 44, my + 60,
+            is_fw ? "Firmware already up to date" : "Keys already up to date", C_TEXT);
+    char cur[140];
+    const char* ver = is_fw ? app.fw_ver : app.keys_ver;
+    if (ver[0]) snprintf(cur, sizeof cur, "You already have the latest %s (v%s).", is_fw ? "firmware" : "keys", ver);
+    else snprintf(cur, sizeof cur, "You already have the latest %s installed.", is_fw ? "firmware" : "keys");
+    ui_text_clip(F_SM, mx + 44, my + 122, mw - 88, cur, C_GREEN);
+    ui_text_clip(F_SM, mx + 44, my + 154, mw - 88,
+                 "No new version was found on the server. Force a fresh download anyway?", C_TEXT2);
+
+    const char* labels[2] = {"Keep current", "Force re-download"};
+    const char* descs[2] = {
+        "Close this dialog without downloading again",
+        is_fw ? "Download and reinstall firmware from the configured source"
+              : "Download and reinstall keys from the configured source"
+    };
+    int oy = my + 198, oh = 68, gap = 12;
+    for (int i = 0; i < 2; i++) {
+        int y = oy + i * (oh + gap);
+        int sel = (app.kf_confirm_sel == i);
+        ui_round_rect(mx + 40, y, mw - 80, oh, 12, sel ? C_PANEL2 : 0xFF101014u);
+        ui_round_rect_outline(mx + 40, y, mw - 80, oh, 12, sel ? 2 : 1, sel ? C_WHITE : C_LINE2);
+        ui_text(F_MED, mx + 64, y + 12, labels[i], sel ? C_TEXT : C_TEXT2);
+        ui_text_clip(F_SMALL, mx + 64, y + 40, mw - 128, descs[i], C_TEXT3);
+    }
+    hint_t hints[3] = {
+        {BTN_CROSS, BTN_NONE, "Confirm"},
+        {BTN_DPAD, BTN_NONE, "Choose"},
+        {BTN_CIRCLE, BTN_NONE, "Back"},
+    };
+    draw_hints(hints, 3);
+}
+
 static void draw_library(void) {
     draw_background();
     draw_topbar();
@@ -2753,9 +2856,18 @@ static void draw_library(void) {
     } else if (!app.lib_loaded) {
         snprintf(kpill, sizeof kpill, "Checking keys...");
         kdot = C_TEXT3;
+    } else if (app.kf_checking) {
+        snprintf(kpill, sizeof kpill, "Checking updates...");
+        kdot = C_AMBER;
+    } else if (!app.keys_cfg) {
+        snprintf(kpill, sizeof kpill, "Keys: edit keys.conf");
+        kdot = C_MUTED;
     } else if (!app.keys_prod_ok || !app.keys_has_header) {
         snprintf(kpill, sizeof kpill, "Keys missing · Triangle");
         kdot = C_RED2;
+    } else if (app.keys_upd) {
+        snprintf(kpill, sizeof kpill, "Keys update v%s · Triangle", app.keys_rver[0] ? app.keys_rver : "new");
+        kdot = C_AMBER;
     } else if (missing_n > 0) {
         snprintf(kpill, sizeof kpill, "%d need keys · Triangle", missing_n);
         kdot = C_AMBER;
@@ -2784,6 +2896,12 @@ static void draw_library(void) {
     } else if (!app.lib_loaded) {
         snprintf(fpill, sizeof fpill, "Checking FW...");
         fdot = C_TEXT3;
+    } else if (!app.fw_cfg) {
+        snprintf(fpill, sizeof fpill, "FW: edit keys.conf");
+        fdot = C_MUTED;
+    } else if (app.fw_ok && app.fw_upd) {
+        snprintf(fpill, sizeof fpill, "FW update v%s · R2", app.fw_rver[0] ? app.fw_rver : "new");
+        fdot = C_AMBER;
     } else if (app.fw_ok) {
         snprintf(fpill, sizeof fpill, "FW %s OK", app.fw_ver[0] ? app.fw_ver : "19.0.1");
         fdot = C_GREEN;
@@ -2810,16 +2928,18 @@ static void draw_library(void) {
     int cur_sel = app.lib_sel[app.lib_panel];
     int sel_needs_fix = (cur_n > 0 && cur_sel >= 0 && cur_sel < cur_n &&
                          (!cur_list[cur_sel].keys_ok || !cur_list[cur_sel].fw_ok));
-    hint_t hints[6];
+    hint_t hints[7];
     int nh = 0;
     if (cur_n > 0)
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, sel_needs_fix ? "Fix Keys/FW" : "Open in Store"};
-    hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, app.keys_fetching ? "Downloading keys..." : "Update Keys"};
-    hints[nh++] = (hint_t){BTN_R2, BTN_NONE, app.fw_fetching ? "Installing FW..." : (app.fw_ok ? "Update FW" : "Install FW")};
+    hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, app.keys_fetching ? "Downloading keys..." : (app.keys_upd ? "Update Keys" : "Keys")};
+    hints[nh++] = (hint_t){BTN_R2, BTN_NONE, app.fw_fetching ? "Installing FW..." : (app.fw_ok ? (app.fw_upd ? "Update FW" : "FW") : "Install FW")};
+    hints[nh++] = (hint_t){BTN_LSTICK, BTN_NONE, "Check updates"};
     hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Panel"};
     hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
     draw_hints(hints, nh);
+    if (app.kf_confirm) draw_kf_confirm();
 }
 
 /* ------------------------------------------------------------------ downloads screen */
@@ -3145,10 +3265,18 @@ static void handle_search_osk_input(void) {
     }
 }
 
+static void open_library_screen(void) {
+    app.screen = SCR_LIBRARY;
+    app.kf_confirm = 0;
+    app.kf_check_pending = 1;
+    app.lib_need = 1;
+    rescan_egl();
+}
+
 static void handle_catalog_input(void) {
     if (!app.online) {
         if (g_hits[PB_A] && !g_job) request_status();
-        if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); }
+        if (g_hits[PB_START]) { open_library_screen(); }
         if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; }
         return;
     }
@@ -3177,7 +3305,7 @@ static void handle_catalog_input(void) {
             }
         }
         if (g_hits[PB_Y]) { app.sort_idx = (app.sort_idx + 1) % 3; trigger_catalog_reload(); }
-        if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); }
+        if (g_hits[PB_START]) { open_library_screen(); }
         if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; }
         return;
     }
@@ -3251,8 +3379,7 @@ static void handle_catalog_input(void) {
         trigger_catalog_reload();
     }
     if (g_hits[PB_START]) {
-        app.screen = SCR_LIBRARY;
-        rescan_egl();
+        open_library_screen();
     }
     if (g_hits[PB_X]) {
         app.screen = SCR_DOWNLOADS;
@@ -3286,7 +3413,7 @@ static void open_game_detail_by_id(int wp_id, const char* fallback_title) {
 
 static void handle_downloads_input(void) {
     if (g_hits[PB_B] || g_hits[PB_X]) { app.screen = SCR_CATALOG; return; }
-    if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); return; }
+    if (g_hits[PB_START]) { open_library_screen(); return; }
     if (g_hits[PB_L1]) { app.dl_last_poll = 0; return; }
     if (app.ndl <= 0) return;
 
@@ -3358,7 +3485,7 @@ static void handle_detail_input(void) {
         app.detail_need = 0;
         return;
     }
-    if (g_hits[PB_START]) { app.screen = SCR_LIBRARY; rescan_egl(); return; }
+    if (g_hits[PB_START]) { open_library_screen(); return; }
     if (app.d.nopts > 0 && !job_active_now()) {
         if (g_hits[PB_DOWN]) { if (app.opt_sel < app.d.nopts - 1) app.opt_sel++; }
         if (g_hits[PB_UP]) { if (app.opt_sel > 0) app.opt_sel--; }
@@ -3399,14 +3526,46 @@ static void clean_search_title(const char* filename, char* out, size_t cap) {
 }
 
 static void handle_library_input(void) {
+    if (app.kf_confirm) {
+        if (g_hits[PB_UP] || g_hits[PB_DOWN]) app.kf_confirm_sel ^= 1;
+        if (g_hits[PB_B]) { app.kf_confirm = 0; return; }
+        if (g_hits[PB_A]) {
+            int mode = app.kf_confirm;
+            int choice = app.kf_confirm_sel;
+            app.kf_confirm = 0;
+            if (choice == 1 && app.online) {
+                if (mode == 1) request_fetch_keys(1);
+                else if (mode == 2) request_fetch_fw(1);
+            }
+        }
+        return;
+    }
     if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; return; }
     if (g_hits[PB_B] || g_hits[PB_START]) { app.screen = SCR_CATALOG; return; }
+    if (g_hits[PB_L3] && app.online) {
+        request_kf_check(1);
+        return;
+    }
     if (g_hits[PB_Y]) {
-        if (app.online && !app.keys_fetching && !app.keys_fetch_pending) request_fetch_keys();
+        if (app.online && !app.keys_fetching && !app.keys_fetch_pending) {
+            if (app.keys_cfg && app.keys_prod_ok && app.keys_title_ok && !app.keys_upd) {
+                app.kf_confirm = 1;
+                app.kf_confirm_sel = 0;
+            } else {
+                request_fetch_keys(1);
+            }
+        }
         return;
     }
     if (g_hits[PB_R2]) {
-        if (app.online && !app.fw_fetching && !app.fw_fetch_pending) request_fetch_fw();
+        if (app.online && !app.fw_fetching && !app.fw_fetch_pending) {
+            if (app.fw_cfg && app.fw_ok && !app.fw_upd) {
+                app.kf_confirm = 2;
+                app.kf_confirm_sel = 0;
+            } else {
+                request_fetch_fw(1);
+            }
+        }
         return;
     }
     if (g_hits[PB_L1] || g_hits[PB_R1] || g_hits[PB_LEFT] || g_hits[PB_RIGHT]) {
@@ -3422,9 +3581,9 @@ static void handle_library_input(void) {
         if (g_hits[PB_A] && *sel >= 0 && *sel < n) {
             egl_entry_t* cur = &list[*sel];
             if (!cur->keys_ok) {
-                if (app.online && !app.keys_fetching && !app.keys_fetch_pending) request_fetch_keys();
+                if (app.online && !app.keys_fetching && !app.keys_fetch_pending) request_fetch_keys(1);
             } else if (!cur->fw_ok) {
-                if (app.online && !app.fw_fetching && !app.fw_fetch_pending) request_fetch_fw();
+                if (app.online && !app.fw_fetching && !app.fw_fetch_pending) request_fetch_fw(1);
             } else if (cur->wp_id > 0) {
                 app.detail_return_screen = SCR_LIBRARY;
                 open_game_detail_by_id(cur->wp_id, cur->catalog_title[0] ? cur->catalog_title : cur->name);
@@ -3608,9 +3767,10 @@ int main(void) {
 
         /* ---- first data loads ---- */
         if (app.online && !app.cats_loaded && !g_job) request_categories();
-        if (app.online && app.keys_fetch_need && !app.keys_fetch_pending && !g_job) request_fetch_keys();
-        if (app.online && app.fw_fetch_need && !app.fw_fetch_pending && !g_job) request_fetch_fw();
-        if (app.online && (app.keys_fetching || app.fw_fetching) && !app.lib_pending && !g_job &&
+        if (app.online && app.keys_fetch_need && !app.keys_fetch_pending && !g_job) request_fetch_keys(app.keys_fetch_force);
+        if (app.online && app.fw_fetch_need && !app.fw_fetch_pending && !g_job) request_fetch_fw(app.fw_fetch_force);
+        if (app.online && app.kf_check_need && !g_job) request_kf_check(1);
+        if (app.online && (app.keys_fetching || app.fw_fetching || app.kf_checking) && !app.lib_pending && !g_job &&
             (now - app.keys_poll_ms > 900)) {
             app.keys_poll_ms = now;
             request_library();

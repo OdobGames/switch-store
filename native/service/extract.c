@@ -732,3 +732,141 @@ int extract_firmware_archive(const char* archive_path, const char* dest_dir,
     archive_read_free(a);
     return count;
 }
+
+/* Recursively search an archive for prod.keys and title.keys (case-insensitive
+   basename, ignoring __MACOSX/ metadata and dotfiles) and write them atomically
+   to prod_out / title_out. Caps each extracted key file at 4 MiB. */
+int extract_keys_archive(const char* archive_path, const char* prod_out, const char* title_out,
+                         int* got_prod, int* got_title, char* err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    if (got_prod) *got_prod = 0;
+    if (got_title) *got_title = 0;
+    int want_prod = (prod_out && prod_out[0]);
+    int want_title = (title_out && title_out[0]);
+    if (!archive_path || !archive_path[0] || (!want_prod && !want_title)) {
+        if (err && errcap) snprintf(err, errcap, "nothing to extract");
+        return -1;
+    }
+
+    struct archive* a = archive_read_new();
+    if (!a) {
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    archive_read_support_filter_all(a);
+    archive_read_support_format_all(a);
+    if (archive_read_open_filename(a, archive_path, 256 * 1024) != ARCHIVE_OK) {
+        if (err && errcap)
+            snprintf(err, errcap, "cannot open keys archive: %s",
+                     archive_error_string(a) ? archive_error_string(a) : "bad archive");
+        archive_read_free(a);
+        return -1;
+    }
+
+    unsigned char* buf = malloc(64 * 1024);
+    if (!buf) {
+        archive_read_free(a);
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+
+    const size_t MAX_KEY_BYTES = 4 * 1024 * 1024;
+    int found_p = 0, found_t = 0;
+    struct archive_entry* entry = NULL;
+    int rc;
+    while ((rc = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        if (archive_entry_filetype(entry) != AE_IFREG) continue;
+        const char* pathname = archive_entry_pathname(entry);
+        if (!pathname || !pathname[0]) {
+            archive_read_data_skip(a);
+            continue;
+        }
+        if (strstr(pathname, "__MACOSX/") || strstr(pathname, "__MACOSX\\")) {
+            archive_read_data_skip(a);
+            continue;
+        }
+        const char* base = pathname;
+        const char* s1 = strrchr(pathname, '/');
+        const char* s2 = strrchr(pathname, '\\');
+        const char* sep = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+        if (sep) base = sep + 1;
+        if (!base[0] || base[0] == '.') {
+            archive_read_data_skip(a);
+            continue;
+        }
+
+        const char* target = NULL;
+        int* flag = NULL;
+        if (want_prod && !found_p && !strcasecmp(base, "prod.keys")) {
+            target = prod_out;
+            flag = &found_p;
+        } else if (want_title && !found_t && !strcasecmp(base, "title.keys")) {
+            target = title_out;
+            flag = &found_t;
+        } else {
+            archive_read_data_skip(a);
+            continue;
+        }
+
+        char part[640];
+        snprintf(part, sizeof part, "%s.part", target);
+        int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            if (err && errcap) snprintf(err, errcap, "cannot write %s (%d)", base, errno);
+            free(buf);
+            archive_read_close(a);
+            archive_read_free(a);
+            return -1;
+        }
+        size_t total = 0;
+        int bad = 0;
+        ssize_t n;
+        while ((n = archive_read_data(a, buf, 64 * 1024)) > 0) {
+            if (total + (size_t)n > MAX_KEY_BYTES) {
+                bad = 1;
+                break;
+            }
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(fd, buf + off, (size_t)(n - off));
+                if (w <= 0) {
+                    if (errno == EINTR) continue;
+                    bad = 1;
+                    break;
+                }
+                off += w;
+            }
+            if (bad) break;
+            total += (size_t)n;
+        }
+        if (n < 0) bad = 1;
+        if (close(fd) != 0) bad = 1;
+        if (bad || total < 32 || rename(part, target) != 0) {
+            unlink(part);
+            if (bad && n < 0) {
+                if (err && errcap)
+                    snprintf(err, errcap, "keys archive read error: %s",
+                             archive_error_string(a) ? archive_error_string(a) : "bad data");
+                free(buf);
+                archive_read_close(a);
+                archive_read_free(a);
+                return -1;
+            }
+            continue;
+        }
+        *flag = 1;
+        if ((!want_prod || found_p) && (!want_title || found_t)) break;
+    }
+
+    free(buf);
+    archive_read_close(a);
+    archive_read_free(a);
+    if (got_prod) *got_prod = found_p;
+    if (got_title) *got_title = found_t;
+    if (!found_p && !found_t) {
+        if (err && errcap && !err[0])
+            snprintf(err, errcap, "archive did not contain prod.keys or title.keys");
+        return -1;
+    }
+    return 0;
+}

@@ -1815,8 +1815,368 @@ static int resolve_via_browser(job_t* j, const char* share_url, const char* prov
  *   "prod.keys <url>" / "title.keys <url>". */
 #define EGL_KEYS EGL_ROOT "/keys"
 #define EGL_USER_KEYS EGL_ROOT "/user/keys"
-#define KEY_SRC_PROD "https://raw.githubusercontent.com/AfterHrs/prodkeys/main/prod.keys"
-#define KEY_SRC_TITLE "https://raw.githubusercontent.com/AfterHrs/prodkeys/main/title.keys"
+#define KEY_SRC_PROD ""
+#define KEY_SRC_TITLE ""
+
+#ifndef KEY_SRC_ZIP
+#define KEY_SRC_ZIP "https://page-monitor-api.onrender.com/api/v1/latest"
+#endif
+#define FW_SRC_URL "https://page-monitor-api.onrender.com/api/v1/latest"
+#define FW_DEFAULT_VER "19.0.1"
+#define FW_VER_FILE DATA_ROOT "/firmware.ver"
+#define FW_MIN_NCAS 50
+#define KEYS_VER_FILE DATA_ROOT "/keys.ver"
+#define KEYS_HASH_FILE DATA_ROOT "/keys.hash"
+#define FW_HASH_FILE DATA_ROOT "/firmware.hash"
+#ifndef FW_MIN_BYTES
+#define FW_MIN_BYTES (10LL * 1024 * 1024)
+#endif
+#define KEYS_CONF_HEADER "# Switch Store — Keys & Firmware configuration (v1)"
+
+typedef struct {
+    char prod_keys[1024];
+    char title_keys[1024];
+    char keys_zip[1024];
+    char firmware[1024];
+    char firmware_ver[40];
+    int fw_ver_explicit;
+} keys_fw_urls_t;
+
+typedef struct {
+    int checked;
+    int checking;
+    long long checked_ms;
+    char keys_ver[40];
+    char keys_hash[96];
+    int keys_has_href;
+    char fw_ver[40];
+    char fw_hash[96];
+    int fw_has_href;
+} kf_remote_t;
+
+static pthread_mutex_t g_kf_check_lock = PTHREAD_MUTEX_INITIALIZER;
+static kf_remote_t g_kf_remote;
+
+static void kf_trim_ws(char* s) {
+    if (!s) return;
+    char* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = 0;
+}
+
+static int kf_url_is_http(const char* s) {
+    return s && (!strncasecmp(s, "http://", 7) || !strncasecmp(s, "https://", 8));
+}
+
+static void kf_clean_url(const char* in, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p && n + 1 < cap; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        out[n++] = (char)*p;
+    }
+    out[n] = 0;
+}
+
+static int kf_file_exists_min(const char* path, long long min_bytes) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && (long long)st.st_size >= min_bytes;
+}
+
+static void kf_read_str(const char* path, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    if (fgets(out, (int)cap, f)) kf_trim_ws(out);
+    fclose(f);
+}
+
+static void kf_write_str(const char* path, const char* val) {
+    if (!path || !val || !val[0]) return;
+    mkdir_p(DATA_ROOT);
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s\n", val);
+    fclose(f);
+}
+
+static void kf_parse_ver(const char* s, int v[3]) {
+    v[0] = v[1] = v[2] = 0;
+    if (!s) return;
+    while (*s && !(*s >= '0' && *s <= '9')) s++;
+    sscanf(s, "%d.%d.%d", &v[0], &v[1], &v[2]);
+}
+
+static int kf_ver_cmp(const char* a, const char* b) {
+    int va[3] = {0, 0, 0}, vb[3] = {0, 0, 0};
+    kf_parse_ver(a, va);
+    kf_parse_ver(b, vb);
+    for (int i = 0; i < 3; i++)
+        if (va[i] != vb[i]) return va[i] < vb[i] ? -1 : 1;
+    return 0;
+}
+
+static int kf_url_looks_binary(const char* url) {
+    if (!url || !url[0]) return 0;
+    return ends_ci(url, ".zip") || ends_ci(url, ".rar") || ends_ci(url, ".7z") ||
+           ends_ci(url, ".keys") || ends_ci(url, ".tar") || ends_ci(url, ".gz");
+}
+
+static void kf_remote_record(int is_fw, const char* ver, const char* hash) {
+    pthread_mutex_lock(&g_kf_check_lock);
+    if (is_fw) {
+        if (ver && ver[0]) snprintf(g_kf_remote.fw_ver, sizeof g_kf_remote.fw_ver, "%s", ver);
+        if (hash && hash[0]) snprintf(g_kf_remote.fw_hash, sizeof g_kf_remote.fw_hash, "%s", hash);
+        g_kf_remote.fw_has_href = 1;
+    } else {
+        if (ver && ver[0]) snprintf(g_kf_remote.keys_ver, sizeof g_kf_remote.keys_ver, "%s", ver);
+        if (hash && hash[0]) snprintf(g_kf_remote.keys_hash, sizeof g_kf_remote.keys_hash, "%s", hash);
+        g_kf_remote.keys_has_href = 1;
+    }
+    g_kf_remote.checked = 1;
+    g_kf_remote.checked_ms = now_ms();
+    pthread_mutex_unlock(&g_kf_check_lock);
+}
+
+static void kf_compare_state(int installed, const char* inst_ver, const char* inst_hash,
+                             int rem_checked, int rem_has_href, const char* rem_ver, const char* rem_hash,
+                             int* upd_avail, int* up_to_date) {
+    if (!installed) {
+        *upd_avail = 0;
+        *up_to_date = 0;
+        return;
+    }
+    if (!rem_checked || !rem_has_href) {
+        *upd_avail = 0;
+        *up_to_date = 1;
+        return;
+    }
+    if (rem_ver && rem_ver[0] && inst_ver && inst_ver[0]) {
+        int cmp = kf_ver_cmp(rem_ver, inst_ver);
+        if (cmp > 0) {
+            *upd_avail = 1;
+            *up_to_date = 0;
+        } else if (cmp < 0) {
+            *upd_avail = 0;
+            *up_to_date = 1;
+        } else if (rem_hash && rem_hash[0] && inst_hash && inst_hash[0] && strcmp(rem_hash, inst_hash) != 0) {
+            *upd_avail = 1;
+            *up_to_date = 0;
+        } else {
+            *upd_avail = 0;
+            *up_to_date = 1;
+        }
+        return;
+    }
+    if (rem_ver && rem_ver[0] && (!inst_ver || !inst_ver[0])) {
+        if (rem_hash && rem_hash[0] && inst_hash && inst_hash[0]) {
+            int diff = (strcmp(rem_hash, inst_hash) != 0);
+            *upd_avail = diff;
+            *up_to_date = !diff;
+        } else {
+            *upd_avail = 1;
+            *up_to_date = 0;
+        }
+        return;
+    }
+    if (rem_hash && rem_hash[0] && inst_hash && inst_hash[0]) {
+        int diff = (strcmp(rem_hash, inst_hash) != 0);
+        *upd_avail = diff;
+        *up_to_date = !diff;
+        return;
+    }
+    *upd_avail = 0;
+    *up_to_date = 1;
+}
+
+static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, const char* zip_in,
+                                 const char* fw_in, const char* ver_in, keys_fw_urls_t* u) {
+    memset(u, 0, sizeof *u);
+    /* 1. Compile-time macros. */
+    if (kf_url_is_http(KEY_SRC_PROD)) snprintf(u->prod_keys, sizeof u->prod_keys, "%s", KEY_SRC_PROD);
+    if (kf_url_is_http(KEY_SRC_TITLE)) snprintf(u->title_keys, sizeof u->title_keys, "%s", KEY_SRC_TITLE);
+    if (kf_url_is_http(KEY_SRC_ZIP)) snprintf(u->keys_zip, sizeof u->keys_zip, "%s", KEY_SRC_ZIP);
+    if (kf_url_is_http(FW_SRC_URL)) snprintf(u->firmware, sizeof u->firmware, "%s", FW_SRC_URL);
+    snprintf(u->firmware_ver, sizeof u->firmware_ver, "19.0.1");
+    u->fw_ver_explicit = 0;
+
+    /* 2. /data/switchstore/keys.conf ("<name> <url>"). */
+    FILE* cf = fopen(DATA_ROOT "/keys.conf", "r");
+    if (cf) {
+        char line[1200], name[80], val[1024];
+        while (fgets(line, sizeof line, cf)) {
+            kf_trim_ws(line);
+            if (!line[0] || line[0] == '#') continue;
+            if (sscanf(line, "%79s %1023s", name, val) == 2) {
+                if (!strcmp(name, "prod.keys") && kf_url_is_http(val))
+                    snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
+                else if (!strcmp(name, "title.keys") && kf_url_is_http(val))
+                    snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
+                else if (!strcmp(name, "keys.zip") && kf_url_is_http(val))
+                    snprintf(u->keys_zip, sizeof u->keys_zip, "%s", val);
+                else if (!strcmp(name, "firmware") && kf_url_is_http(val))
+                    snprintf(u->firmware, sizeof u->firmware, "%s", val);
+                else if (!strcmp(name, "firmware_ver")) {
+                    snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", val);
+                    u->fw_ver_explicit = 1;
+                }
+            }
+        }
+        fclose(cf);
+    }
+
+    /* 3. Explicit API input parameters. */
+    if (prod_in && prod_in[0] && kf_url_is_http(prod_in))
+        snprintf(u->prod_keys, sizeof u->prod_keys, "%s", prod_in);
+    if (title_in && title_in[0] && kf_url_is_http(title_in))
+        snprintf(u->title_keys, sizeof u->title_keys, "%s", title_in);
+    if (zip_in && zip_in[0] && kf_url_is_http(zip_in))
+        snprintf(u->keys_zip, sizeof u->keys_zip, "%s", zip_in);
+    if (fw_in && fw_in[0] && kf_url_is_http(fw_in))
+        snprintf(u->firmware, sizeof u->firmware, "%s", fw_in);
+    if (ver_in && ver_in[0]) {
+        snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", ver_in);
+        u->fw_ver_explicit = 1;
+    }
+}
+
+static void ensure_keys_conf(void) {
+    mkdir_p(DATA_ROOT);
+    const char* path = DATA_ROOT "/keys.conf";
+    const char* tmp = DATA_ROOT "/keys.conf.tmp";
+
+    keys_fw_urls_t u;
+    memset(&u, 0, sizeof u);
+    char custom[4096];
+    custom[0] = 0;
+    size_t custom_len = 0;
+    int existed = 0;
+
+    FILE* rf = fopen(path, "r");
+    if (rf) {
+        existed = 1;
+        char line[1200];
+        int first = 1;
+        while (fgets(line, sizeof line, rf)) {
+            if (first) {
+                first = 0;
+                if (!strncmp(line, KEYS_CONF_HEADER, strlen(KEYS_CONF_HEADER))) {
+                    fclose(rf);
+                    return; /* already on v1 format; leave manual edits untouched */
+                }
+            }
+            kf_trim_ws(line);
+            if (!line[0] || line[0] == '#') continue;
+            char name[80], val[1024];
+            if (sscanf(line, "%79s %1023s", name, val) == 2) {
+                if (!strcmp(name, "keys.zip") && kf_url_is_http(val)) {
+                    snprintf(u.keys_zip, sizeof u.keys_zip, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "firmware") && kf_url_is_http(val)) {
+                    snprintf(u.firmware, sizeof u.firmware, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "prod.keys") && kf_url_is_http(val)) {
+                    snprintf(u.prod_keys, sizeof u.prod_keys, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "title.keys") && kf_url_is_http(val)) {
+                    snprintf(u.title_keys, sizeof u.title_keys, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "firmware_ver")) {
+                    snprintf(u.firmware_ver, sizeof u.firmware_ver, "%s", val);
+                    u.fw_ver_explicit = 1;
+                    continue;
+                }
+            }
+            size_t llen = strlen(line);
+            if (custom_len + llen + 2 < sizeof custom) {
+                memcpy(custom + custom_len, line, llen);
+                custom_len += llen;
+                custom[custom_len++] = '\n';
+                custom[custom_len] = 0;
+            }
+        }
+        fclose(rf);
+    }
+
+    FILE* wf = fopen(tmp, "w");
+    if (!wf) return;
+
+    fprintf(wf,
+        KEYS_CONF_HEADER "\n"
+        "#\n"
+        "# On PS5, created automatically on first launch at /data/switchstore/keys.conf.\n"
+        "# Older configs without the (v1) header are migrated cleanly once, keeping\n"
+        "# your existing values and commenting out unused options.\n"
+        "#\n"
+        "# Format: <name> <value> (one entry per line, separated by whitespace).\n"
+        "# Lines starting with '#' and blank lines are ignored.\n"
+        "# Re-read on every check/download — no rebuild or restart required.\n"
+        "#\n"
+        "# Uncomment and replace with your own URL(s):\n"
+        "\n"
+        "# Archive with prod.keys/title.keys, or JSON manifest with KEYS/DOWNLOAD link\n");
+    if (u.keys_zip[0]) fprintf(wf, "keys.zip %s\n", u.keys_zip);
+    else fputs("# keys.zip https://example.invalid/latest.json\n", wf);
+
+    fputs("\n"
+          "# Firmware ZIP, or JSON manifest with FIRMWARE/DOWNLOAD link\n"
+          "# (When keys.zip and firmware share a URL, only one HTTP request is made.)\n", wf);
+    if (u.firmware[0]) fprintf(wf, "firmware %s\n", u.firmware);
+    else fputs("# firmware https://example.invalid/latest.json\n", wf);
+
+    fputs("\n"
+          "# Optional: direct separate URLs instead of keys.zip\n", wf);
+    if (u.prod_keys[0]) fprintf(wf, "prod.keys %s\n", u.prod_keys);
+    else fputs("# prod.keys https://example.invalid/prod.keys\n", wf);
+    if (u.title_keys[0]) fprintf(wf, "title.keys %s\n", u.title_keys);
+    else fputs("# title.keys https://example.invalid/title.keys\n", wf);
+
+    fputs("\n"
+          "# Optional: force a fixed firmware version string.\n"
+          "# Leave commented out to detect dynamically from first_row.text.\n", wf);
+    if (u.fw_ver_explicit && u.firmware_ver[0]) fprintf(wf, "firmware_ver %s\n", u.firmware_ver);
+    else fputs("# firmware_ver 23.5.0\n", wf);
+
+    fputs("\n"
+          "# Expected JSON manifest structure (when using a manifest endpoint):\n"
+          "# {\n"
+          "#   \"available\": true,\n"
+          "#   \"first_row\": {\n"
+          "#     \"text\": \"v23.5.0 (Latest) DOWNLOAD\",\n"
+          "#     \"links\": [\n"
+          "#       { \"label\": \"KEYS\", \"href\": \"<url or base64 url>\" },\n"
+          "#       { \"label\": \"FIRMWARE\", \"href\": \"<url or base64 url>\" }\n"
+          "#     ]\n"
+          "#   },\n"
+          "#   \"content_hash\": \"<optional hash used for update detection>\"\n"
+          "# }\n", wf);
+
+    if (custom_len > 0) {
+        fputs("\n# Preserved custom entries:\n", wf);
+        fputs(custom, wf);
+    }
+
+    int err = ferror(wf);
+    if (fclose(wf) != 0 || err) {
+        unlink(tmp);
+        return;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return;
+    }
+    slog("keys: %s %s", existed ? "migrated to v1 format" : "created template", path);
+}
 
 enum { SW_UNKNOWN = 0, SW_BASE = 1, SW_UPDATE = 2, SW_DLC = 3 };
 
@@ -2222,72 +2582,428 @@ static void inspect_switch_file(const char* fullpath, const char* filename, cons
     }
 }
 
-static int fetch_keys_file(const char* url, const char* dest) {
+static int keys_file_is_archive(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char b[264];
+    ssize_t n = read(fd, b, sizeof b);
+    close(fd);
+    if (n >= 4 && b[0] == 'P' && b[1] == 'K' &&
+        (b[2] == 3 || b[2] == 5 || b[2] == 7) && (b[3] == 4 || b[3] == 6 || b[3] == 8)) return 1;
+    if (n >= 6 && !memcmp(b, "7z\xBC\xAF\x27\x1C", 6)) return 1;
+    if (n >= 4 && !memcmp(b, "Rar!", 4)) return 1;
+    if (n >= 2 && b[0] == 0x1F && b[1] == 0x8B) return 1;
+    if (n >= 6 && !memcmp(b, "\xFD\x37\x7A\x58\x5A\x00", 6)) return 1;
+    if (n >= 4 && !memcmp(b, "\x28\xB5\x2F\xFD", 4)) return 1;
+    if (n >= 262 && !memcmp(b + 257, "ustar", 5)) return 1;
+    return 0;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+static size_t b64_decode_str(const char* in, char* out, size_t cap) {
+    if (!in || !out || cap < 2) return 0;
+    unsigned int acc = 0;
+    int bits = 0;
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p; p++) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') break;
+        int v = b64_val(c);
+        if (v < 0) { out[0] = 0; return 0; }
+        acc = (acc << 6) | (unsigned int)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n + 1 >= cap) { out[0] = 0; return 0; }
+            out[n++] = (char)((acc >> bits) & 0xFFu);
+        }
+    }
+    out[n] = 0;
+    return n;
+}
+
+static int extract_ver_from_text(const char* text, char* out, size_t cap) {
+    if (!text || !out || cap < 4) return 0;
+    out[0] = 0;
+    for (const char* p = text; *p; p++) {
+        if (p > text && isalnum((unsigned char)p[-1])) continue;
+        const char* s = p;
+        if (*s == 'v' || *s == 'V') s++;
+        if (!isdigit((unsigned char)*s)) continue;
+        const char* q = s;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q != '.' || !isdigit((unsigned char)q[1])) continue;
+        q++;
+        while (isdigit((unsigned char)*q)) q++;
+        if (*q == '.' && isdigit((unsigned char)q[1])) {
+            q++;
+            while (isdigit((unsigned char)*q)) q++;
+        }
+        size_t len = (size_t)(q - s);
+        if (len >= 3 && len < cap) {
+            memcpy(out, s, len);
+            out[len] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int json_find_links_container(cJSON* node, int depth, cJSON** links_out, const char** text_out) {
+    if (!node || depth > 6) return 0;
+    if (cJSON_IsObject(node)) {
+        cJSON* links = cJSON_GetObjectItemCaseSensitive(node, "links");
+        if (links && cJSON_IsArray(links)) {
+            if (links_out) *links_out = links;
+            if (text_out) *text_out = js(node, "text");
+            return 1;
+        }
+        for (cJSON* ch = node->child; ch; ch = ch->next) {
+            if (json_find_links_container(ch, depth + 1, links_out, text_out)) return 1;
+        }
+    } else if (cJSON_IsArray(node)) {
+        for (cJSON* ch = node->child; ch; ch = ch->next) {
+            if (json_find_links_container(ch, depth + 1, links_out, text_out)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int json_extract_links_href(const char* buf, size_t len, const char* prefer_label,
+                                   char* out, size_t cap, char* ver_out, size_t ver_cap,
+                                   char* hash_out, size_t hash_cap) {
+    if (!buf || !len || !out || cap < 16) return 0;
+    out[0] = 0;
+    if (ver_out && ver_cap > 0) ver_out[0] = 0;
+    if (hash_out && hash_cap > 0) hash_out[0] = 0;
+    size_t i = 0;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i >= len || (buf[i] != '{' && buf[i] != '[')) return 0;
+
+    cJSON* root = cJSON_ParseWithLength(buf, len);
+    if (!root) return 0;
+
+    if (hash_out && hash_cap > 0 && cJSON_IsObject(root)) {
+        const char* ch = js(root, "content_hash");
+        if (ch && *ch) snprintf(hash_out, hash_cap, "%s", ch);
+    }
+
+    cJSON* links = NULL;
+    const char* row_text = NULL;
+    json_find_links_container(root, 0, &links, &row_text);
+    if (ver_out && ver_cap > 0 && row_text && row_text[0])
+        extract_ver_from_text(row_text, ver_out, ver_cap);
+
+    const char* opp_label = NULL;
+    if (prefer_label && !strcasecmp(prefer_label, "KEYS")) opp_label = "FIRMWARE";
+    else if (prefer_label && !strcasecmp(prefer_label, "FIRMWARE")) opp_label = "KEYS";
+
+    int found = 0;
+    if (links && cJSON_IsArray(links)) {
+        char dl_fallback[1024] = {0};
+        char any_fallback[1024] = {0};
+        cJSON* it = NULL;
+        cJSON_ArrayForEach(it, links) {
+            if (!cJSON_IsObject(it)) continue;
+            const char* href = js(it, "href");
+            const char* label = js(it, "label");
+            if (!href || !*href) continue;
+            char cleaned[1024];
+            kf_clean_url(href, cleaned, sizeof cleaned);
+            if (!kf_url_is_http(cleaned)) {
+                char decoded[1024];
+                if (b64_decode_str(href, decoded, sizeof decoded) > 0)
+                    kf_clean_url(decoded, cleaned, sizeof cleaned);
+            }
+            if (!cleaned[0] || !kf_url_is_http(cleaned)) continue;
+            if (prefer_label && prefer_label[0] && label && !strcasecmp(label, prefer_label)) {
+                snprintf(out, cap, "%s", cleaned);
+                found = 1;
+                break;
+            }
+            if (label && !strcasecmp(label, "DOWNLOAD")) {
+                if (!dl_fallback[0]) snprintf(dl_fallback, sizeof dl_fallback, "%s", cleaned);
+                continue;
+            }
+            if (opp_label && label && !strcasecmp(label, opp_label)) continue;
+            if (!any_fallback[0]) snprintf(any_fallback, sizeof any_fallback, "%s", cleaned);
+        }
+        if (!found && dl_fallback[0]) {
+            snprintf(out, cap, "%s", dl_fallback);
+            found = 1;
+        } else if (!found && any_fallback[0]) {
+            snprintf(out, cap, "%s", any_fallback);
+            found = 1;
+        }
+    }
+
+    cJSON_Delete(root);
+    return found;
+}
+
+static int fetch_keys_file_ex(const char* url, const char* dest, char* ver_out, size_t ver_cap,
+                              char* hash_out, size_t hash_cap) {
+    if (ver_out && ver_cap > 0) ver_out[0] = 0;
+    if (hash_out && hash_cap > 0) hash_out[0] = 0;
+    if (!url || !*url) return -1;
     char* buf = NULL;
     size_t len = 0;
     long st = 0;
-    if (curl_get_mem(url, &buf, &len, &st, 60, 4 * 1024 * 1024) != 0 || st != 200 || !buf || len < 64) {
+    if (curl_get_mem(url, &buf, &len, &st, 60, 16 * 1024 * 1024) != 0 || st != 200 || !buf || len == 0) {
+        free(buf);
+        return -1;
+    }
+    char next_url[1024];
+    if (json_extract_links_href(buf, len, "KEYS", next_url, sizeof next_url, ver_out, ver_cap, hash_out, hash_cap)) {
+        slog("keys: resolved download href from JSON response");
+        free(buf);
+        buf = NULL;
+        len = 0;
+        st = 0;
+        if (curl_get_mem(next_url, &buf, &len, &st, 60, 16 * 1024 * 1024) != 0 || st != 200 || !buf) {
+            free(buf);
+            return -1;
+        }
+    }
+    if (len < 64) {
         free(buf);
         return -1;
     }
     FILE* f = fopen(dest, "wb");
     if (!f) { free(buf); return -1; }
     size_t w = fwrite(buf, 1, len, f);
-    fclose(f);
+    if (fclose(f) != 0) w = 0;
     free(buf);
     return w == len ? 0 : -1;
 }
 
-static void* fetch_keys_thread(void* arg) {
+static int fetch_keys_file(const char* url, const char* dest) {
+    return fetch_keys_file_ex(url, dest, NULL, 0, NULL, 0);
+}
+
+static void* kf_check_thread(void* arg) {
     (void)arg;
+    keys_fw_urls_t u;
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    const char* keys_url = u.keys_zip[0] ? u.keys_zip : u.prod_keys;
+    const char* fw_url = u.firmware;
+    int do_keys = (keys_url[0] && !kf_url_looks_binary(keys_url));
+    int do_fw = (fw_url[0] && !kf_url_looks_binary(fw_url));
+    int same_url = (do_keys && do_fw && !strcmp(keys_url, fw_url));
+
+    char k_ver[40] = {0}, k_hash[96] = {0}, k_href[1024] = {0};
+    char f_ver[40] = {0}, f_hash[96] = {0}, f_href[1024] = {0};
+    int k_ok = 0, f_ok = 0;
+    int any_fetched = 0;
+
+    if (do_keys) {
+        char* buf = NULL;
+        size_t len = 0;
+        long st = 0;
+        if (curl_get_mem(keys_url, &buf, &len, &st, 15, 256 * 1024) == 0 && st == 200 && buf && len > 0) {
+            any_fetched = 1;
+            k_ok = json_extract_links_href(buf, len, "KEYS", k_href, sizeof k_href,
+                                           k_ver, sizeof k_ver, k_hash, sizeof k_hash);
+            if (same_url) {
+                f_ok = json_extract_links_href(buf, len, "FIRMWARE", f_href, sizeof f_href,
+                                               f_ver, sizeof f_ver, f_hash, sizeof f_hash);
+            }
+        }
+        free(buf);
+    }
+
+    if (do_fw && !same_url) {
+        char* buf = NULL;
+        size_t len = 0;
+        long st = 0;
+        if (curl_get_mem(fw_url, &buf, &len, &st, 15, 256 * 1024) == 0 && st == 200 && buf && len > 0) {
+            any_fetched = 1;
+            f_ok = json_extract_links_href(buf, len, "FIRMWARE", f_href, sizeof f_href,
+                                           f_ver, sizeof f_ver, f_hash, sizeof f_hash);
+        }
+        free(buf);
+    }
+
+    pthread_mutex_lock(&g_kf_check_lock);
+    if (any_fetched) {
+        g_kf_remote.checked = 1;
+        g_kf_remote.checked_ms = now_ms();
+        if (do_keys) {
+            g_kf_remote.keys_has_href = k_ok;
+            snprintf(g_kf_remote.keys_ver, sizeof g_kf_remote.keys_ver, "%s", k_ver);
+            snprintf(g_kf_remote.keys_hash, sizeof g_kf_remote.keys_hash, "%s", k_hash);
+        }
+        if (do_fw) {
+            g_kf_remote.fw_has_href = f_ok;
+            snprintf(g_kf_remote.fw_ver, sizeof g_kf_remote.fw_ver, "%s", f_ver);
+            snprintf(g_kf_remote.fw_hash, sizeof g_kf_remote.fw_hash, "%s", f_hash);
+        }
+    }
+    g_kf_remote.checking = 0;
+    pthread_mutex_unlock(&g_kf_check_lock);
+    if (any_fetched)
+        slog("setup: remote check done (keys=%s fw=%s)", k_ver[0] ? k_ver : (k_ok ? "ok" : "none"),
+             f_ver[0] ? f_ver : (f_ok ? "ok" : "none"));
+    return NULL;
+}
+
+static int kf_check_async(int force) {
+    keys_fw_urls_t u;
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    const char* keys_url = u.keys_zip[0] ? u.keys_zip : u.prod_keys;
+    const char* fw_url = u.firmware;
+    int can_check = (keys_url[0] && !kf_url_looks_binary(keys_url)) ||
+                    (fw_url[0] && !kf_url_looks_binary(fw_url));
+    if (!can_check) return 0;
+
+    long long now = now_ms();
+    pthread_mutex_lock(&g_kf_check_lock);
+    if (g_kf_remote.checking) {
+        pthread_mutex_unlock(&g_kf_check_lock);
+        return 0;
+    }
+    if (!force && g_kf_remote.checked && (now - g_kf_remote.checked_ms) < 5 * 60 * 1000LL) {
+        pthread_mutex_unlock(&g_kf_check_lock);
+        return 0;
+    }
+    g_kf_remote.checking = 1;
+    pthread_mutex_unlock(&g_kf_check_lock);
+
+    if (spawn_thread_big(NULL, kf_check_thread, NULL, 1) != 0) {
+        pthread_mutex_lock(&g_kf_check_lock);
+        g_kf_remote.checking = 0;
+        pthread_mutex_unlock(&g_kf_check_lock);
+        return -1;
+    }
+    return 1;
+}
+
+static int install_prod_keys_tmp(const char* tmp_path) {
+    keys_inv_t cur_inv, new_inv;
+    memset(&cur_inv, 0, sizeof cur_inv); cur_inv.max_master_key = -1;
+    memset(&new_inv, 0, sizeof new_inv); new_inv.max_master_key = -1;
+    parse_prod_keys_file(EGL_KEYS "/prod.keys", &cur_inv);
+    parse_prod_keys_file(tmp_path, &new_inv);
+    int rc = 0;
+    if (!new_inv.has_header_key) {
+        rc = -1;
+        unlink(tmp_path);
+    } else if (!cur_inv.prod_ok || !cur_inv.has_header_key ||
+               new_inv.max_master_key >= cur_inv.max_master_key) {
+        if (rename(tmp_path, EGL_KEYS "/prod.keys") != 0) {
+            rc = -1;
+            unlink(tmp_path);
+        }
+    } else {
+        /* Existing manual prod.keys covers newer master keys: keep it. */
+        unlink(tmp_path);
+    }
+    free_keys_inventory(&cur_inv);
+    free_keys_inventory(&new_inv);
+    return rc;
+}
+
+typedef struct {
+    keys_fw_urls_t urls;
+    int force;
+} keys_job_arg_t;
+
+static void* fetch_keys_thread(void* arg) {
+    keys_job_arg_t* job = (keys_job_arg_t*)arg;
+    keys_fw_urls_t u;
+    if (job) {
+        u = job->urls;
+        free(job);
+    } else {
+        resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    }
+
     pthread_mutex_lock(&g_keys_lock);
     g_keys_fetching = 1;
     snprintf(g_keys_msg, sizeof g_keys_msg, "Downloading keys...");
     mkdir_p(EGL_KEYS);
     mkdir_p(EGL_USER_KEYS);
-    char prod_url[600], title_url[600];
-    snprintf(prod_url, sizeof prod_url, "%s", KEY_SRC_PROD);
-    snprintf(title_url, sizeof title_url, "%s", KEY_SRC_TITLE);
-    FILE* f = fopen(DATA_ROOT "/keys.conf", "r");
-    if (f) {
-        char line[700], name[80], url[600];
-        while (fgets(line, sizeof line, f)) {
-            if (sscanf(line, "%79s %599s", name, url) == 2) {
-                if (!strcmp(name, "prod.keys")) snprintf(prod_url, sizeof prod_url, "%s", url);
-                else if (!strcmp(name, "title.keys")) snprintf(title_url, sizeof title_url, "%s", url);
+
+    int okp = -1, okt = -1;
+    char kver[40] = {0}, khash[96] = {0};
+    const char* zip_tmp = EGL_KEYS "/keys.archive.tmp";
+    const char* prod_tmp = EGL_KEYS "/prod.keys.tmp";
+    const char* title_tmp = EGL_KEYS "/title.keys.tmp";
+    unlink(zip_tmp);
+    unlink(prod_tmp);
+    unlink(title_tmp);
+
+    if (u.keys_zip[0]) {
+        char zerr[200] = {0};
+        if (fetch_keys_file_ex(u.keys_zip, zip_tmp, kver, sizeof kver, khash, sizeof khash) == 0) {
+            int got_p = 0, got_t = 0;
+            if (keys_file_is_archive(zip_tmp) &&
+                extract_keys_archive(zip_tmp, prod_tmp, title_tmp, &got_p, &got_t, zerr, sizeof zerr) == 0) {
+                if (got_p) okp = install_prod_keys_tmp(prod_tmp);
+                if (got_t) {
+                    merge_title_keys_files(EGL_KEYS "/title.keys", title_tmp, EGL_KEYS "/title.keys");
+                    unlink(title_tmp);
+                    okt = 0;
+                }
+            } else {
+                slog("keys: zip extract failed (%s)", zerr[0] ? zerr : "not an archive");
             }
+            unlink(zip_tmp);
         }
-        fclose(f);
     }
 
-    int okp = fetch_keys_file(prod_url, EGL_KEYS "/prod.keys.tmp");
-    if (okp == 0) {
-        keys_inv_t cur_inv, new_inv;
-        memset(&cur_inv, 0, sizeof cur_inv); cur_inv.max_master_key = -1;
-        memset(&new_inv, 0, sizeof new_inv); new_inv.max_master_key = -1;
-        parse_prod_keys_file(EGL_KEYS "/prod.keys", &cur_inv);
-        parse_prod_keys_file(EGL_KEYS "/prod.keys.tmp", &new_inv);
-        if (!new_inv.has_header_key) {
-            okp = -1;
-            unlink(EGL_KEYS "/prod.keys.tmp");
-        } else if (!cur_inv.prod_ok || !cur_inv.has_header_key ||
-                   new_inv.max_master_key >= cur_inv.max_master_key) {
-            if (rename(EGL_KEYS "/prod.keys.tmp", EGL_KEYS "/prod.keys") != 0) {
-                okp = -1;
-                unlink(EGL_KEYS "/prod.keys.tmp");
+    if (okp != 0 && u.prod_keys[0]) {
+        if (fetch_keys_file_ex(u.prod_keys, prod_tmp, kver, sizeof kver, khash, sizeof khash) == 0) {
+            if (keys_file_is_archive(prod_tmp)) {
+                char zerr[200] = {0};
+                int got_p = 0, got_t = 0;
+                if (extract_keys_archive(prod_tmp, zip_tmp, title_tmp, &got_p, &got_t, zerr, sizeof zerr) == 0) {
+                    if (got_p) okp = install_prod_keys_tmp(zip_tmp);
+                    if (got_t && okt != 0) {
+                        merge_title_keys_files(EGL_KEYS "/title.keys", title_tmp, EGL_KEYS "/title.keys");
+                        unlink(title_tmp);
+                        okt = 0;
+                    }
+                }
+                unlink(prod_tmp);
+                unlink(zip_tmp);
+            } else {
+                okp = install_prod_keys_tmp(prod_tmp);
             }
-        } else {
-            /* Existing manual prod.keys covers newer master keys: keep it. */
-            unlink(EGL_KEYS "/prod.keys.tmp");
         }
-        free_keys_inventory(&cur_inv);
-        free_keys_inventory(&new_inv);
     }
 
-    int okt = fetch_keys_file(title_url, EGL_KEYS "/title.keys.tmp");
-    if (okt == 0) {
-        merge_title_keys_files(EGL_KEYS "/title.keys", EGL_KEYS "/title.keys.tmp", EGL_KEYS "/title.keys");
-        unlink(EGL_KEYS "/title.keys.tmp");
+    if (okt != 0 && u.title_keys[0]) {
+        if (fetch_keys_file_ex(u.title_keys, title_tmp, kver[0] ? NULL : kver, kver[0] ? 0 : sizeof kver,
+                               khash[0] ? NULL : khash, khash[0] ? 0 : sizeof khash) == 0) {
+            if (keys_file_is_archive(title_tmp)) {
+                char zerr[200] = {0};
+                int got_p = 0, got_t = 0;
+                if (extract_keys_archive(title_tmp, okp != 0 ? prod_tmp : NULL, zip_tmp, &got_p, &got_t, zerr, sizeof zerr) == 0) {
+                    if (got_p && okp != 0) okp = install_prod_keys_tmp(prod_tmp);
+                    if (got_t) {
+                        merge_title_keys_files(EGL_KEYS "/title.keys", zip_tmp, EGL_KEYS "/title.keys");
+                        unlink(zip_tmp);
+                        okt = 0;
+                    }
+                }
+                unlink(title_tmp);
+                unlink(zip_tmp);
+            } else {
+                merge_title_keys_files(EGL_KEYS "/title.keys", title_tmp, EGL_KEYS "/title.keys");
+                unlink(title_tmp);
+                okt = 0;
+            }
+        }
     }
 
     /* Sync keys to /data/eglantineps5/user/keys as well. */
@@ -2296,8 +3012,12 @@ static void* fetch_keys_thread(void* arg) {
 
     keys_inv_t final_inv;
     load_keys_inventory(&final_inv);
+    int any_ok = (okp == 0 || okt == 0);
     g_keys_last_ok = (okp == 0 && okt == 0) ? 1 : (final_inv.prod_ok ? 1 : 0);
-    if (okp == 0 && okt == 0 && final_inv.max_master_key >= 0) {
+    if (any_ok && final_inv.prod_ok && final_inv.max_master_key >= 0) {
+        if (kver[0]) kf_write_str(KEYS_VER_FILE, kver);
+        if (khash[0]) kf_write_str(KEYS_HASH_FILE, khash);
+        if (kver[0] || khash[0]) kf_remote_record(0, kver, khash);
         snprintf(g_keys_msg, sizeof g_keys_msg, "Keys updated (mk00..%02x, %d title keys)",
                  final_inv.max_master_key, final_inv.nrights);
     } else if (final_inv.prod_ok && final_inv.max_master_key >= 0) {
@@ -2314,9 +3034,42 @@ static void* fetch_keys_thread(void* arg) {
     return NULL;
 }
 
+static int keys_fetch_async_ex(const char* prod_in, const char* title_in, const char* zip_in,
+                               int force, char* err, size_t errcap) {
+    keys_fw_urls_t u;
+    resolve_keys_fw_urls(prod_in, title_in, zip_in, NULL, NULL, &u);
+    if (!u.prod_keys[0] && !u.title_keys[0] && !u.keys_zip[0]) {
+        if (err && errcap) snprintf(err, errcap, "Set prod.keys / title.keys / keys.zip in %s/keys.conf", DATA_ROOT);
+        return -1;
+    }
+    if (!force && kf_file_exists_min(EGL_KEYS "/prod.keys", 32) && kf_file_exists_min(EGL_KEYS "/title.keys", 32)) {
+        char inst_ver[40] = {0}, inst_hash[96] = {0};
+        kf_read_str(KEYS_VER_FILE, inst_ver, sizeof inst_ver);
+        kf_read_str(KEYS_HASH_FILE, inst_hash, sizeof inst_hash);
+        kf_remote_t r;
+        pthread_mutex_lock(&g_kf_check_lock);
+        r = g_kf_remote;
+        pthread_mutex_unlock(&g_kf_check_lock);
+        int upd_avail = 0, up_to_date = 0;
+        kf_compare_state(1, inst_ver, inst_hash, r.checked, r.keys_has_href, r.keys_ver, r.keys_hash,
+                         &upd_avail, &up_to_date);
+        if (!upd_avail) return 0;
+    }
+    if (g_keys_fetching) return 0;
+    keys_job_arg_t* job = calloc(1, sizeof *job);
+    if (!job) return -1;
+    job->urls = u;
+    job->force = force;
+    if (spawn_thread_big(NULL, fetch_keys_thread, job, 1) != 0) {
+        free(job);
+        slog("keys fetch thread failed");
+        return -1;
+    }
+    return 1;
+}
+
 static void keys_fetch_async(void) {
-    if (g_keys_fetching) return;
-    if (spawn_thread_big(NULL, fetch_keys_thread, NULL, 1) != 0) slog("keys fetch thread failed");
+    keys_fetch_async_ex(NULL, NULL, NULL, 0, NULL, 0);
 }
 
 /* ---- Switch firmware for EglantinePS5 ----
@@ -2324,10 +3077,6 @@ static void keys_fetch_async(void) {
  * (matched to prod.keys up to FW 19.0.x / master_key_12) before encrypted .nsp/.xci
  * games pass startup setup. Override source URL with "firmware <url>" in
  * /data/switchstore/keys.conf. */
-#define FW_SRC_URL "https://github.com/THZoria/NX_Firmware/releases/download/19.0.1/Firmware.19.0.1.zip"
-#define FW_DEFAULT_VER "19.0.1"
-#define FW_VER_FILE DATA_ROOT "/firmware.ver"
-#define FW_MIN_NCAS 50
 
 static pthread_mutex_t g_fw_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_fw_fetching = 0;
@@ -2423,38 +3172,13 @@ static void fw_clean_dir(const char* dir) {
     rmdir(dir);
 }
 
-static void* fetch_firmware_thread(void* arg) {
-    (void)arg;
-    pthread_mutex_lock(&g_fw_lock);
-    g_fw_fetching = 1;
+static CURLcode fw_download_to_file(const char* url, const char* dest, long* st_out) {
+    if (st_out) *st_out = 0;
+    CURLcode rc = CURLE_FAILED_INIT;
+    long st = 0;
     g_fw_got = 0;
     g_fw_total = 0;
-    g_fw_extracted = 0;
-    snprintf(g_fw_phase, sizeof g_fw_phase, "downloading");
-    snprintf(g_fw_msg, sizeof g_fw_msg, "Downloading firmware %s...", FW_DEFAULT_VER);
-
-    mkdir_p(DL_DIR);
-    mkdir_p(EGL_FW);
-    char fw_url[600];
-    snprintf(fw_url, sizeof fw_url, "%s", FW_SRC_URL);
-    FILE* cf = fopen(DATA_ROOT "/keys.conf", "r");
-    if (cf) {
-        char line[700], name[80], url[600];
-        while (fgets(line, sizeof line, cf)) {
-            if (sscanf(line, "%79s %599s", name, url) == 2 && !strcmp(name, "firmware"))
-                snprintf(fw_url, sizeof fw_url, "%s", url);
-        }
-        fclose(cf);
-    }
-
-    const char* zip_part = DL_DIR "/firmware.zip.part";
-    const char* stage = EGL_FW ".staging";
-    unlink(zip_part);
-    fw_clean_dir(stage);
-
-    long st = 0;
-    CURLcode rc = CURLE_FAILED_INIT;
-    FILE* out = fopen(zip_part, "wb");
+    FILE* out = fopen(dest, "wb");
     char* vbuf = malloc(256 * 1024);
     if (out) {
         if (vbuf) setvbuf(out, vbuf, _IOFBF, 256 * 1024);
@@ -2465,12 +3189,11 @@ static void* fetch_firmware_thread(void* arg) {
             curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
             curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 10240L);
             curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);
-            curl_easy_setopt(c, CURLOPT_URL, fw_url);
+            curl_easy_setopt(c, CURLOPT_URL, url);
             curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, fw_write_cb);
             curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
             curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
             curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, fw_xfer_cb);
-            slog("firmware: downloading %s", fw_url);
             rc = curl_easy_perform(c);
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
             curl_easy_cleanup(c);
@@ -2478,10 +3201,83 @@ static void* fetch_firmware_thread(void* arg) {
         fclose(out);
     }
     free(vbuf);
+    if (st_out) *st_out = st;
+    return rc;
+}
+
+typedef struct {
+    keys_fw_urls_t urls;
+    int force;
+} fw_job_arg_t;
+
+static void* fetch_firmware_thread(void* arg) {
+    fw_job_arg_t* job = (fw_job_arg_t*)arg;
+    keys_fw_urls_t u;
+    if (job) {
+        u = job->urls;
+        free(job);
+    } else {
+        resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    }
+    char fw_url[1024], fw_ver[40], fw_hash[96] = {0};
+    snprintf(fw_url, sizeof fw_url, "%s", u.firmware);
+    snprintf(fw_ver, sizeof fw_ver, "%s", u.firmware_ver[0] ? u.firmware_ver : FW_DEFAULT_VER);
+
+    pthread_mutex_lock(&g_fw_lock);
+    g_fw_fetching = 1;
+    g_fw_got = 0;
+    g_fw_total = 0;
+    g_fw_extracted = 0;
+    snprintf(g_fw_phase, sizeof g_fw_phase, "downloading");
+    snprintf(g_fw_msg, sizeof g_fw_msg, "Downloading firmware %s...", fw_ver);
+
+    mkdir_p(DL_DIR);
+    mkdir_p(EGL_FW);
+
+    const char* zip_part = DL_DIR "/firmware.zip.part";
+    const char* stage = EGL_FW ".staging";
+    unlink(zip_part);
+    fw_clean_dir(stage);
+
+    /* If fw_url points to a JSON manifest, resolve the FIRMWARE href (and version/hash). */
+    if (!kf_url_looks_binary(fw_url)) {
+        char* mbuf = NULL;
+        size_t mlen = 0;
+        long mst = 0;
+        if (curl_get_mem(fw_url, &mbuf, &mlen, &mst, 30, 256 * 1024) == 0 && mst == 200 && mbuf && mlen > 0) {
+            size_t i = 0;
+            while (i < mlen && (mbuf[i] == ' ' || mbuf[i] == '\t' || mbuf[i] == '\r' || mbuf[i] == '\n')) i++;
+            int looks_json = (i < mlen && (mbuf[i] == '{' || mbuf[i] == '['));
+            char next_url[1024], parsed_ver[40] = {0};
+            if (looks_json) {
+                if (!json_extract_links_href(mbuf, mlen, "FIRMWARE", next_url, sizeof next_url,
+                                             parsed_ver, sizeof parsed_ver, fw_hash, sizeof fw_hash)) {
+                    free(mbuf);
+                    snprintf(g_fw_msg, sizeof g_fw_msg, "No FIRMWARE link in JSON manifest");
+                    slog("firmware: JSON manifest had no FIRMWARE link");
+                    g_fw_phase[0] = 0;
+                    g_fw_fetching = 0;
+                    pthread_mutex_unlock(&g_fw_lock);
+                    return NULL;
+                }
+                snprintf(fw_url, sizeof fw_url, "%s", next_url);
+                if (!u.fw_ver_explicit && parsed_ver[0]) {
+                    snprintf(fw_ver, sizeof fw_ver, "%s", parsed_ver);
+                    snprintf(g_fw_msg, sizeof g_fw_msg, "Downloading firmware %s...", fw_ver);
+                }
+                slog("firmware: resolved download href from JSON response (ver=%s)", fw_ver);
+            }
+        }
+        free(mbuf);
+    }
+
+    long st = 0;
+    slog("firmware: downloading %s", fw_url);
+    CURLcode rc = fw_download_to_file(fw_url, zip_part, &st);
 
     struct stat fst;
     long long zsz = (stat(zip_part, &fst) == 0) ? (long long)fst.st_size : 0;
-    if (rc != CURLE_OK || st != 200 || zsz < 10LL * 1024 * 1024) {
+    if (rc != CURLE_OK || st != 200 || zsz < FW_MIN_BYTES) {
         snprintf(g_fw_msg, sizeof g_fw_msg, "Firmware download failed (%s HTTP %ld)",
                  curl_easy_strerror(rc), st);
         slog("firmware: download failed rc=%d (%s) http=%ld size=%lld",
@@ -2540,22 +3336,52 @@ static void* fetch_firmware_thread(void* arg) {
     }
     fw_clean_dir(stage);
 
-    FILE* vf = fopen(FW_VER_FILE, "w");
-    if (vf) {
-        fprintf(vf, "%s\n", FW_DEFAULT_VER);
-        fclose(vf);
-    }
-    snprintf(g_fw_msg, sizeof g_fw_msg, "Firmware %s installed (%d NCAs)", FW_DEFAULT_VER, moved);
-    slog("firmware: installed %d NCAs into %s (version %s)", moved, EGL_FW, FW_DEFAULT_VER);
+    kf_write_str(FW_VER_FILE, fw_ver);
+    if (fw_hash[0]) kf_write_str(FW_HASH_FILE, fw_hash);
+    if (fw_ver[0] || fw_hash[0]) kf_remote_record(1, fw_ver, fw_hash);
+    snprintf(g_fw_msg, sizeof g_fw_msg, "Firmware %s installed (%d NCAs)", fw_ver, moved);
+    slog("firmware: installed %d NCAs into %s (version %s)", moved, EGL_FW, fw_ver);
     g_fw_phase[0] = 0;
     g_fw_fetching = 0;
     pthread_mutex_unlock(&g_fw_lock);
     return NULL;
 }
 
+static int firmware_fetch_async_ex(const char* fw_in, const char* ver_in, int force, char* err, size_t errcap) {
+    keys_fw_urls_t u;
+    resolve_keys_fw_urls(NULL, NULL, NULL, fw_in, ver_in, &u);
+    if (!u.firmware[0]) {
+        if (err && errcap) snprintf(err, errcap, "Set firmware in %s/keys.conf", DATA_ROOT);
+        return -1;
+    }
+    if (!force && count_firmware_ncas() >= FW_MIN_NCAS) {
+        char inst_ver[40] = {0}, inst_hash[96] = {0};
+        read_fw_version(inst_ver, sizeof inst_ver);
+        kf_read_str(FW_HASH_FILE, inst_hash, sizeof inst_hash);
+        kf_remote_t r;
+        pthread_mutex_lock(&g_kf_check_lock);
+        r = g_kf_remote;
+        pthread_mutex_unlock(&g_kf_check_lock);
+        int upd_avail = 0, up_to_date = 0;
+        kf_compare_state(1, inst_ver, inst_hash, r.checked, r.fw_has_href, r.fw_ver, r.fw_hash,
+                         &upd_avail, &up_to_date);
+        if (!upd_avail) return 0;
+    }
+    if (g_fw_fetching) return 0;
+    fw_job_arg_t* job = calloc(1, sizeof *job);
+    if (!job) return -1;
+    job->urls = u;
+    job->force = force;
+    if (spawn_thread_big(NULL, fetch_firmware_thread, job, 1) != 0) {
+        free(job);
+        slog("firmware fetch thread failed");
+        return -1;
+    }
+    return 1;
+}
+
 static void firmware_fetch_async(void) {
-    if (g_fw_fetching) return;
-    if (spawn_thread_big(NULL, fetch_firmware_thread, NULL, 1) != 0) slog("firmware fetch thread failed");
+    firmware_fetch_async_ex(NULL, NULL, 0, NULL, 0);
 }
 
 /* ---- download with libcurl ---- */
@@ -3911,6 +4737,23 @@ static char* query_param(const char* query, const char* key, char* out, size_t c
 }
 
 static cJSON* build_keys_json(const keys_inv_t* inv) {
+    keys_fw_urls_t u;
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    int cfg = (u.prod_keys[0] != 0 || u.title_keys[0] != 0 || u.keys_zip[0] != 0);
+    int installed = (inv->prod_ok && inv->title_ok);
+    char inst_ver[40] = {0}, inst_hash[96] = {0};
+    if (installed) {
+        kf_read_str(KEYS_VER_FILE, inst_ver, sizeof inst_ver);
+        kf_read_str(KEYS_HASH_FILE, inst_hash, sizeof inst_hash);
+    }
+    kf_remote_t r;
+    pthread_mutex_lock(&g_kf_check_lock);
+    r = g_kf_remote;
+    pthread_mutex_unlock(&g_kf_check_lock);
+    int upd_avail = 0, up_to_date = 0;
+    kf_compare_state(installed, inst_ver, inst_hash, r.checked, r.keys_has_href, r.keys_ver, r.keys_hash,
+                     &upd_avail, &up_to_date);
+    int stale_keys = (!inv->prod_ok && !inv->title_ok && !g_keys_fetching);
     cJSON* o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "prodOk", inv->prod_ok && inv->has_header_key);
     cJSON_AddBoolToObject(o, "titleOk", inv->title_ok != 0);
@@ -3919,8 +4762,15 @@ static cJSON* build_keys_json(const keys_inv_t* inv) {
     cJSON_AddNumberToObject(o, "titleKeyCount", inv->nrights);
     cJSON_AddNumberToObject(o, "prodSize", (double)inv->prod_size);
     cJSON_AddNumberToObject(o, "titleSize", (double)inv->title_size);
+    cJSON_AddBoolToObject(o, "configured", cfg);
+    cJSON_AddStringToObject(o, "configPath", DATA_ROOT "/keys.conf");
+    cJSON_AddStringToObject(o, "version", inst_ver);
+    cJSON_AddStringToObject(o, "remoteVersion", r.keys_ver);
+    cJSON_AddBoolToObject(o, "checking", r.checking);
+    cJSON_AddBoolToObject(o, "updateAvailable", upd_avail);
+    cJSON_AddBoolToObject(o, "upToDate", up_to_date);
     cJSON_AddBoolToObject(o, "fetching", g_keys_fetching != 0);
-    cJSON_AddStringToObject(o, "status", g_keys_msg);
+    cJSON_AddStringToObject(o, "status", stale_keys ? "" : g_keys_msg);
 
     cJSON* pk = cJSON_CreateObject();
     cJSON_AddBoolToObject(pk, "exists", inv->prod_ok != 0);
@@ -3936,18 +4786,38 @@ static cJSON* build_keys_json(const keys_inv_t* inv) {
 
 static cJSON* build_firmware_json(int fw_ncas) {
     if (fw_ncas < 0) fw_ncas = count_firmware_ncas();
-    char ver[32];
-    read_fw_version(ver, sizeof ver);
+    keys_fw_urls_t u;
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    int installed = (fw_ncas >= FW_MIN_NCAS);
+    char ver[40] = {0}, inst_hash[96] = {0};
+    if (fw_ncas > 0) {
+        read_fw_version(ver, sizeof ver);
+        kf_read_str(FW_HASH_FILE, inst_hash, sizeof inst_hash);
+    }
+    kf_remote_t r;
+    pthread_mutex_lock(&g_kf_check_lock);
+    r = g_kf_remote;
+    pthread_mutex_unlock(&g_kf_check_lock);
+    int upd_avail = 0, up_to_date = 0;
+    kf_compare_state(installed, ver, inst_hash, r.checked, r.fw_has_href, r.fw_ver, r.fw_hash,
+                     &upd_avail, &up_to_date);
+    int stale_fw = (fw_ncas == 0 && !g_fw_fetching);
     cJSON* o = cJSON_CreateObject();
-    cJSON_AddBoolToObject(o, "ok", fw_ncas >= FW_MIN_NCAS);
+    cJSON_AddBoolToObject(o, "ok", installed);
     cJSON_AddNumberToObject(o, "ncaCount", fw_ncas);
-    cJSON_AddStringToObject(o, "version", ver[0] ? ver : (fw_ncas >= FW_MIN_NCAS ? FW_DEFAULT_VER : ""));
+    cJSON_AddStringToObject(o, "version", ver[0] ? ver : (installed ? FW_DEFAULT_VER : ""));
+    cJSON_AddStringToObject(o, "remoteVersion", r.fw_ver);
+    cJSON_AddBoolToObject(o, "checking", r.checking);
+    cJSON_AddBoolToObject(o, "updateAvailable", upd_avail);
+    cJSON_AddBoolToObject(o, "upToDate", up_to_date);
+    cJSON_AddBoolToObject(o, "configured", u.firmware[0] != 0);
+    cJSON_AddStringToObject(o, "configPath", DATA_ROOT "/keys.conf");
     cJSON_AddBoolToObject(o, "fetching", g_fw_fetching != 0);
     cJSON_AddStringToObject(o, "phase", g_fw_phase);
     cJSON_AddNumberToObject(o, "got", (double)g_fw_got);
     cJSON_AddNumberToObject(o, "total", (double)g_fw_total);
     cJSON_AddNumberToObject(o, "extracted", g_fw_extracted);
-    cJSON_AddStringToObject(o, "status", g_fw_msg);
+    cJSON_AddStringToObject(o, "status", stale_fw ? "" : g_fw_msg);
     return o;
 }
 
@@ -4192,10 +5062,31 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         return;
     }
     if (!strcmp(path, "/api/keys/fetch") && !strcmp(method, "POST")) {
-        keys_fetch_async();
-        cJSON* o = cJSON_CreateObject();
+        char prod_in[1024] = {0}, title_in[1024] = {0}, zip_in[1024] = {0};
+        int force = 1;
+        if (body && bodylen) {
+            cJSON* root = cJSON_ParseWithLength(body, bodylen);
+            if (root) {
+                const char* pv = js(root, "prodUrl");
+                const char* tv = js(root, "titleUrl");
+                const char* zv = js(root, "zipUrl");
+                cJSON* fv = cJSON_GetObjectItemCaseSensitive(root, "force");
+                if (pv && *pv) snprintf(prod_in, sizeof prod_in, "%s", pv);
+                if (tv && *tv) snprintf(title_in, sizeof title_in, "%s", tv);
+                if (zv && *zv) snprintf(zip_in, sizeof zip_in, "%s", zv);
+                if (cJSON_IsBool(fv)) force = cJSON_IsTrue(fv);
+                cJSON_Delete(root);
+            }
+        }
+        char err[200] = {0};
+        int rc = keys_fetch_async_ex(prod_in, title_in, zip_in, force, err, sizeof err);
+        if (rc < 0) { respond_err(fd, 409, err[0] ? err : "keys fetch failed"); return; }
+        keys_inv_t inv;
+        load_keys_inventory(&inv);
+        cJSON* o = build_keys_json(&inv);
+        free_keys_inventory(&inv);
         cJSON_AddBoolToObject(o, "ok", 1);
-        cJSON_AddBoolToObject(o, "fetching", 1);
+        cJSON_AddBoolToObject(o, "started", rc > 0);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -4207,10 +5098,49 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         return;
     }
     if (!strcmp(path, "/api/firmware/fetch") && !strcmp(method, "POST")) {
-        firmware_fetch_async();
-        cJSON* o = cJSON_CreateObject();
+        char fw_in[1024] = {0}, ver_in[40] = {0};
+        int force = 1;
+        if (body && bodylen) {
+            cJSON* root = cJSON_ParseWithLength(body, bodylen);
+            if (root) {
+                const char* uv = js(root, "url");
+                const char* vv = js(root, "version");
+                cJSON* fv = cJSON_GetObjectItemCaseSensitive(root, "force");
+                if (uv && *uv) snprintf(fw_in, sizeof fw_in, "%s", uv);
+                if (vv && *vv) snprintf(ver_in, sizeof ver_in, "%s", vv);
+                if (cJSON_IsBool(fv)) force = cJSON_IsTrue(fv);
+                cJSON_Delete(root);
+            }
+        }
+        char err[200] = {0};
+        int rc = firmware_fetch_async_ex(fw_in, ver_in, force, err, sizeof err);
+        if (rc < 0) { respond_err(fd, 409, err[0] ? err : "firmware fetch failed"); return; }
+        cJSON* o = build_firmware_json(-1);
         cJSON_AddBoolToObject(o, "ok", 1);
-        cJSON_AddBoolToObject(o, "fetching", 1);
+        cJSON_AddBoolToObject(o, "started", rc > 0);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/setup/check") && !strcmp(method, "POST")) {
+        int force = 0;
+        if (body && bodylen) {
+            cJSON* root = cJSON_ParseWithLength(body, bodylen);
+            if (root) {
+                cJSON* fv = cJSON_GetObjectItemCaseSensitive(root, "force");
+                if (cJSON_IsBool(fv)) force = cJSON_IsTrue(fv);
+                cJSON_Delete(root);
+            }
+        }
+        int started = kf_check_async(force);
+        keys_inv_t inv;
+        load_keys_inventory(&inv);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", started >= 0);
+        cJSON_AddBoolToObject(o, "started", started > 0);
+        cJSON_AddItemToObject(o, "keys", build_keys_json(&inv));
+        cJSON_AddItemToObject(o, "firmware", build_firmware_json(-1));
+        free_keys_inventory(&inv);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -4280,6 +5210,10 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         return;
     }
     if (!strcmp(path, "/api/library")) {
+        char chk[12] = {0};
+        query_param(query, "check", chk, sizeof chk);
+        if (!strcmp(chk, "force") || !strcmp(chk, "2")) kf_check_async(1);
+        else if (!strcmp(chk, "1")) kf_check_async(0);
         typedef struct {
             char name[220];
             long long size;
@@ -4493,6 +5427,7 @@ int main(void) {
     load_catalog();
     load_library();
     load_pc_resolver();
+    ensure_keys_conf();
     keys_fetch_async();
     if (has_encrypted_installed_files() && count_firmware_ncas() < FW_MIN_NCAS) {
         slog("firmware missing for encrypted games; auto-installing %s", FW_DEFAULT_VER);

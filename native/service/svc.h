@@ -52,6 +52,11 @@ int nsz_to_nsp(const char* in_path, const char* out_path, volatile int* cancel, 
 int extract_firmware_archive(const char* archive_path, const char* dest_dir,
                              volatile int* extracted_out, char* err, size_t errcap);
 
+/* Recursively find prod.keys and title.keys inside an archive (case-insensitive,
+   ignoring __MACOSX/ and dotfiles) and write them atomically to prod_out/title_out. */
+int extract_keys_archive(const char* archive_path, const char* prod_out, const char* title_out,
+                         int* got_prod, int* got_title, char* err, size_t errcap);
+
 /* Browser link capture (capture.c): while the in-app PS5 WebBrowserDialog is
    showing a locked file-host page (e.g. DataNodes), scan the browser's network
    process memory (read-only via kernel_proc_copyout) for the ready signed
